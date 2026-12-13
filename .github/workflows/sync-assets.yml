@@ -1,0 +1,84 @@
+name: Sync Claw 2 Asset Packs
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_packs:
+        description: 'Optional comma-separated pack names to rebuild (e.g. BaseAssets,EN)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-assets
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Fetch existing latest release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest --json assets --jq '.assets[].name' > /tmp/release-assets.txt 2>/dev/null; then
+            echo "Found existing 'latest' release ($(wc -l < /tmp/release-assets.txt) assets)."
+          else
+            : > /tmp/release-assets.txt
+            echo "No existing 'latest' release found; will create one if needed."
+          fi
+
+      - name: Detect upstream release-index changes
+        id: detect
+        run: |
+          python3 scripts/detect_changes.py \
+            --local-index release-index.json \
+            --save-upstream /tmp/upstream-release-index.json \
+            --release-assets-file /tmp/release-assets.txt \
+            --force-packs "${{ inputs.force_packs }}" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Package updated or missing asset packs
+        if: steps.detect.outputs.changed_packs != ''
+        run: |
+          python3 scripts/pack_assets.py \
+            --index-url "file:///tmp/upstream-release-index.json" \
+            --packs "${{ steps.detect.outputs.changed_packs }}" \
+            --out dist \
+            --workers 4
+
+      - name: Upload new zip packs to latest release (preserving older versions)
+        if: steps.detect.outputs.changed_packs != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest \
+              --title "latest" \
+              --notes "Packaged Claw 2 asset packs from https://captainclawnet.github.io/Claw2/release-index.json. Older pack versions are preserved."
+          fi
+          gh release upload latest dist/*.zip --clobber
+
+      - name: Update tracked release-index.json
+        if: steps.detect.outputs.index_changed == 'true'
+        run: |
+          cp /tmp/upstream-release-index.json release-index.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add release-index.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Sync release-index.json"
+            git push
+          fi
